@@ -195,6 +195,7 @@ class ModelConfig:
     annual_fusion: Literal["residual", "concat"] = "residual"
     annual_context_pooling: bool = False
     annual_exact_mask_coverage: bool = False
+    annual_highres_support_mode: Literal["legacy", "geometric"] = "legacy"
 
     @property
     def sensor_channels(self) -> dict[str, int]:
@@ -230,6 +231,14 @@ class InputMaskingConfig:
     spatial_block_prob: float = 0.0
     spatial_block_size: int = 16
     spatial_block_ratio: float = 0.15
+
+
+@dataclass(frozen=True)
+class HighresAvailabilityDropoutConfig:
+    """Training-only removal of whole high-res sources or observations."""
+
+    source_prob: float = 0.0
+    observation_prob: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -279,6 +288,7 @@ class TrainingConfig:
     highres_loss_weight: float = 1.0
     highres_visible_targets: bool = False
     highres_visible_weight: float | None = None
+    highres_availability_dropout: HighresAvailabilityDropoutConfig | None = None
     compile: bool = False
     annual_vmf_lr_multiplier: float = 1.0
     annual_feature_anchor_weight: float = 0.0
@@ -502,6 +512,7 @@ def _parse_model(value: Any) -> ModelConfig:
             "annual_fusion",
             "annual_context_pooling",
             "annual_exact_mask_coverage",
+            "annual_highres_support_mode",
         },
         required={"embed_dim", "num_months", "input_sources", "target_heads"},
     )
@@ -522,6 +533,11 @@ def _parse_model(value: Any) -> ModelConfig:
     fusion = _string(raw.get("annual_fusion", "residual"), "model.annual_fusion")
     if fusion not in {"residual", "concat"}:
         raise ConfigError("model.annual_fusion must be residual or concat")
+    support_mode = _string(
+        raw.get("annual_highres_support_mode", "legacy"), "model.annual_highres_support_mode"
+    )
+    if support_mode not in {"legacy", "geometric"}:
+        raise ConfigError("model.annual_highres_support_mode must be legacy or geometric")
     pan_sources = raw.get("annual_pan_sources", [])
     if not isinstance(pan_sources, list) or not all(isinstance(name, str) for name in pan_sources):
         raise ConfigError("model.annual_pan_sources must be a source list")
@@ -554,6 +570,7 @@ def _parse_model(value: Any) -> ModelConfig:
         annual_exact_mask_coverage=_boolean(
             raw.get("annual_exact_mask_coverage", False), "model.annual_exact_mask_coverage"
         ),
+        annual_highres_support_mode=support_mode,
     )
 
 
@@ -622,6 +639,26 @@ def _parse_masking(value: Any, model: ModelConfig) -> InputMaskingConfig:
     )
 
 
+def _parse_highres_availability_dropout(value: Any) -> HighresAvailabilityDropoutConfig | None:
+    if value is None:
+        return None
+    raw = _strict(
+        value,
+        "training.highres_availability_dropout",
+        allowed={"source_prob", "observation_prob"},
+    )
+    probabilities = {
+        name: _finite_float(raw.get(name, 0.0), f"training.highres_availability_dropout.{name}")
+        for name in ("source_prob", "observation_prob")
+    }
+    for name, probability in probabilities.items():
+        if not 0.0 <= probability <= 1.0:
+            raise ConfigError(f"training.highres_availability_dropout.{name} 必须位于 [0, 1]")
+    if all(probability == 0.0 for probability in probabilities.values()):
+        raise ConfigError("training.highres_availability_dropout 至少需要一个非零概率")
+    return HighresAvailabilityDropoutConfig(**probabilities)
+
+
 def _parse_training(value: Any, model: ModelConfig) -> TrainingConfig:
     fields = {
         "epochs",
@@ -653,6 +690,7 @@ def _parse_training(value: Any, model: ModelConfig) -> TrainingConfig:
         "highres_loss_weight",
         "highres_visible_targets",
         "highres_visible_weight",
+        "highres_availability_dropout",
         "compile",
         "input_masking",
         "independent_targets",
@@ -787,6 +825,9 @@ def _parse_training(value: Any, model: ModelConfig) -> TrainingConfig:
             _non_negative_float(raw["highres_visible_weight"], "training.highres_visible_weight")
             if raw.get("highres_visible_weight") is not None
             else None
+        ),
+        highres_availability_dropout=_parse_highres_availability_dropout(
+            raw.get("highres_availability_dropout")
         ),
         compile=_boolean(raw.get("compile", False), "training.compile"),
         input_masking=_parse_masking(raw.get("input_masking", {}), model),

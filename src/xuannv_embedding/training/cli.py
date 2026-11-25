@@ -51,6 +51,7 @@ def build_training_system(config: Config) -> TrainingSystem:
             backbone=config.model.annual_backbone,
             fusion=config.model.annual_fusion,
             context_pooling=config.model.annual_context_pooling,
+            support_mode=config.model.annual_highres_support_mode,
         )
         return TrainingSystem(model, AnnualLoss(config))
     model = AEFModel(

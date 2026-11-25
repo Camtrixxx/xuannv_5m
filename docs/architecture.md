@@ -64,6 +64,19 @@ Float64 几何权重。它不改变特征面积聚合算子，也不增加模型
 的输入路径；新旧输入策略须显式登记，不能静默混用。测试覆盖 128→640 完整支持、
 非整数网格面积守恒、真实 nodata 和遮挡值不可见性。
 
+`model.annual_highres_support_mode: geometric` 把高分分支的增益从逐景注册质量中解耦。
+历史 `legacy` 路径把 `exp(-offset/5)` 乘进分支支撑，而实测 `offset_m` 由 10m 整数格点的
+NCC 峰值给出，只有 0 与 10 两种取值，即 1.0 与 0.135；它同时缩放门控残差，于是同一 patch 内
+不同景之间出现 7.4 倍台阶，并在高分足迹边界表现为跨地块色带。`geometric` 只用地理覆盖
+决定分支增益与 `available`，注册质量仅参与同一 source 内的观测加权与跨来源混合。该开关
+不增加参数，旧权重可直接用新模式推理，但两种模式的输出须分别登记，不能混用。测试覆盖
+单景低质量时增益仍为 1、半幅覆盖时增益为 0.5、以及质量仍改变池化特征。
+
+`training.highres_availability_dropout` 在训练期按 `source_prob` 整源、按 `observation_prob`
+单观测丢弃高分输入，重建目标与解码请求保持不变，使“少一景高分”成为正常输入状态，而不是
+只在推理时才会出现的分布外事件。该增广只作用于 `training=True` 的批次准备，推理路径不受影响，
+默认关闭。
+
 `training.highres_visible_weight` 为显式的可见区域像素权重；留出区域的像素权重固定为 1。
 高分损失按两类区域的加权有效支持度归一化，再按观测与 source 聚合，最后乘既有的
 `highres_loss_weight`。训练同时报告 `highres_heldout_recon` 与 `highres_visible_recon`。

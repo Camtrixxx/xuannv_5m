@@ -78,8 +78,14 @@ def prepare_annual_batch(batch: dict, config, *, training: bool, generator=None)
                     hidden if training else torch.ones_like(hidden)
                 )
     observations, highres_targets, requests = [], [], []
+    availability = config.training.highres_availability_dropout
     for sample_index, sample in enumerate(batch["highres_observations"]):
         inputs, sample_targets, sample_requests = [], [], []
+        dropped_sources = set()
+        if training and availability is not None and availability.source_prob > 0:
+            for name in sorted({item["metadata"]["source"] for item in sample}):
+                if torch.rand((), generator=generator) < availability.source_prob:
+                    dropped_sources.add(name)
         for item in sample:
             metadata = item["metadata"]
             source = metadata["source"]
@@ -111,15 +117,26 @@ def prepare_annual_batch(batch: dict, config, *, training: bool, generator=None)
             month_hidden = bool(hidden_months[sample_index, acquisition.month - 1])
             keep = (coverage[0, 0] >= 1 - 1e-6) & ~torch.tensor(month_hidden)
             input_mask = original_mask & keep
-            inputs.append(
-                {
-                    "source": source,
-                    "values": torch.where(input_mask[None], item["values"], 0.0),
-                    "mask": input_mask,
-                    "date_features": date_features,
-                    "quality_weight": quality,
-                }
-            )
+            keep_input = source not in dropped_sources
+            if (
+                keep_input
+                and training
+                and availability is not None
+                and availability.observation_prob > 0
+            ):
+                keep_input = bool(
+                    torch.rand((), generator=generator) >= availability.observation_prob
+                )
+            if keep_input:
+                inputs.append(
+                    {
+                        "source": source,
+                        "values": torch.where(input_mask[None], item["values"], 0.0),
+                        "mask": input_mask,
+                        "date_features": date_features,
+                        "quality_weight": quality,
+                    }
+                )
             heldout = (coverage[0, 0] <= 1e-6) | month_hidden
             # 默认只监督被遮住的高分像素；打开 highres_visible_targets 后可见像素也作为目标，
             # 要求 64 维瓶颈保留高分细节，而不仅是从低分推断缺失的高分。

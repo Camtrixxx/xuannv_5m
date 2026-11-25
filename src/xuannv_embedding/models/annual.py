@@ -181,8 +181,12 @@ class Annual5mModel(nn.Module):
         backbone: str = "stp",
         fusion: str = "residual",
         context_pooling: bool = False,
+        support_mode: str = "legacy",
     ) -> None:
         super().__init__()
+        if support_mode not in {"legacy", "geometric"}:
+            raise ValueError("Annual highres support mode must be legacy or geometric")
+        self.support_mode = support_mode
         self.sensor_channels = dict(sensor_channels)
         self.source_roles = dict(source_roles)
         # DDP and optimizer checkpoints match parameters by registration order.
@@ -411,24 +415,33 @@ class Annual5mModel(nn.Module):
                 for name in branch_features
             }
             supports = {name: base.new_zeros(1, 1, *base.shape[-2:]) for name in branch_features}
-            source_sums, source_weights, source_supports = {}, {}, {}
+            gains = {name: base.new_zeros(1, 1, *base.shape[-2:]) for name in branch_features}
+            source_sums, source_weights, source_supports, source_covers = {}, {}, {}, {}
             for observation in sample:
                 source = observation["source"]
                 if source not in self.highres_encoders:
                     raise ValueError(f"Unknown annual highres source: {source}")
                 mask = observation["mask"][None, None].float()
                 features = self.highres_encoders[source](observation["values"][None], mask)
-                features, support = masked_resample(features, mask, tuple(base.shape[-2:]))
+                features, coverage = masked_resample(features, mask, tuple(base.shape[-2:]))
                 if source in self.pan_sources:
-                    features = self.highres_projections[source](features) * (support > 0)
-                support = support * observation["quality_weight"]
+                    features = self.highres_projections[source](features) * (coverage > 0)
+                quality = observation["quality_weight"]
+                confidence = coverage * quality
+                if self.support_mode == "legacy":
+                    # Historical path: registration quality also scales the branch gain,
+                    # so a per-scene weight step becomes a visible gain step at footprints.
+                    coverage = confidence
                 weights = self.highres_pools[source].weights(
-                    features, support, observation["date_features"][None]
+                    features, confidence, observation["date_features"][None]
                 )
                 source_sums[source] = source_sums.get(source, 0) + features * weights
                 source_weights[source] = source_weights.get(source, 0) + weights
                 source_supports[source] = torch.maximum(
-                    source_supports.get(source, torch.zeros_like(support)), support
+                    source_supports.get(source, torch.zeros_like(confidence)), confidence
+                )
+                source_covers[source] = torch.maximum(
+                    source_covers.get(source, torch.zeros_like(coverage)), coverage
                 )
             for source, feature_sum in source_sums.items():
                 branch = "pan" if source in self.pan_sources else "ms"
@@ -437,9 +450,10 @@ class Annual5mModel(nn.Module):
                     sums[branch] + feature_sum / source_weights[source].clamp(min=1e-6) * confidence
                 )
                 supports[branch] = supports[branch] + confidence
+                gains[branch] = gains[branch] + source_covers[source]
             for branch in branch_features:
                 branch_features[branch].append(sums[branch] / supports[branch].clamp(min=1e-6))
-                branch_supports[branch].append(supports[branch].clamp(max=1))
+                branch_supports[branch].append(gains[branch].clamp(max=1))
         return (
             torch.cat(branch_features["ms"]),
             torch.cat(branch_features["pan"]),
