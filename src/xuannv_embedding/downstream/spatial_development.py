@@ -409,7 +409,7 @@ def export(args):
             if digest(Path(frozen["path"])) != frozen["sha256"]:
                 raise ValueError("Development manifest changed")
             dc = development_dataset_config(config.data.datasets, frozen)
-            dataset = annual_dataset(config, dc)
+            dataset = annual_dataset(config, dc, inference_only=True)
             loader = DataLoader(
                 dataset,
                 batch_size=2,

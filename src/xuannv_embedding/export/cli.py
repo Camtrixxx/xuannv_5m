@@ -82,7 +82,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             from xuannv_embedding.data.annual_dataset import collate_annual_observations
             from xuannv_embedding.training.annual_data import annual_dataset
 
-            dataset = annual_dataset(config, dataset_config, max_records=args.limit)
+            dataset = annual_dataset(
+                config, dataset_config, max_records=args.limit, inference_only=True
+            )
             collate_fn = collate_annual_observations
         else:
             dataset = RegionRasterDataset(config, dataset_config, max_records=args.limit)

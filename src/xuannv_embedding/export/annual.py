@@ -25,7 +25,7 @@ def export_annual_batches(model, batches, output_root, *, config, device):
                 batch["source_masks"],
                 batch["timestamps"],
                 source_pixel_masks=batch["source_pixel_masks"],
-                highres_observations=batch["highres_observations"],
+                highres_observations=batch.get("highres_observations"),
                 decode=False,
             )
             for index, metadata in enumerate(raw["metadata"]):
