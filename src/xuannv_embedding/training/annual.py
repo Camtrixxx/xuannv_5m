@@ -13,6 +13,7 @@ from torch import distributed, nn
 
 from xuannv_embedding.models.annual import masked_resample, visibility_coverage
 from xuannv_embedding.training.losses import batch_uniformity_loss, reconstruction_loss
+from xuannv_embedding.training.texture import TextureLoss, texture_targets
 
 
 def prepare_annual_batch(batch: dict, config, *, training: bool, generator=None) -> dict:
@@ -77,6 +78,29 @@ def prepare_annual_batch(batch: dict, config, *, training: bool, generator=None)
                 target_masks[name] = original_mask & (
                     hidden if training else torch.ones_like(hidden)
                 )
+    prepared = {
+        "source_frames": frames,
+        "source_masks": temporal_masks,
+        "source_pixel_masks": pixel_masks,
+        "timestamps": timestamps,
+        "targets": targets,
+        "target_masks": target_masks,
+        "metadata": batch["metadata"],
+        "patch_ids": [item["patch_id"] for item in batch["metadata"]],
+    }
+    if config.model.annual_context_pooling:
+        prepared["source_validity_masks"] = validity_masks
+    if "independent_targets" in batch:
+        prepared["independent_targets"] = batch["independent_targets"]
+    if config.model.annual_fusion == "texture":
+        if training:
+            if not config.training.highres_visible_targets:
+                raise ValueError("Texture supervision requires all valid highres targets")
+            prepared["highres_targets"] = texture_targets(
+                batch["highres_observations"], config.model, base_size
+            )
+        return prepared
+
     observations, highres_targets, requests = [], [], []
     availability = config.training.highres_availability_dropout
     for sample_index, sample in enumerate(batch["highres_observations"]):
@@ -171,25 +195,10 @@ def prepare_annual_batch(batch: dict, config, *, training: bool, generator=None)
         highres_targets.append(sample_targets)
         requests.append(sample_requests)
     return {
-        **(
-            {"independent_targets": batch["independent_targets"]}
-            if "independent_targets" in batch
-            else {}
-        ),
-        "source_frames": frames,
-        "source_masks": temporal_masks,
-        "source_pixel_masks": pixel_masks,
-        **(
-            {"source_validity_masks": validity_masks} if config.model.annual_context_pooling else {}
-        ),
-        "timestamps": timestamps,
+        **prepared,
         "highres_observations": observations,
         "reconstruction_requests": requests,
-        "targets": targets,
-        "target_masks": target_masks,
         "highres_targets": highres_targets,
-        "metadata": batch["metadata"],
-        "patch_ids": [item["patch_id"] for item in batch["metadata"]],
     }
 
 
@@ -223,6 +232,9 @@ class AnnualLoss(nn.Module):
         )
         self.highres_loss_weight = config.training.highres_loss_weight
         self.highres_visible_weight = config.training.highres_visible_weight
+        self.texture = (
+            TextureLoss(config.model.embed_dim) if config.model.annual_fusion == "texture" else None
+        )
         self.latent_predictor = (
             nn.Conv2d(config.model.embed_dim, config.model.embed_dim, 1)
             if self.latent_prediction_weight
@@ -273,9 +285,12 @@ class AnnualLoss(nn.Module):
             result[f"recon_{name}"] = loss
         source_losses = defaultdict(list)
         partition_losses = {name: defaultdict(list) for name in ("heldout", "visible")}
-        for predictions, sample_targets in zip(
-            output.highres_reconstructions, highres_targets or [], strict=True
-        ):
+        pairs = (
+            zip(output.highres_reconstructions, highres_targets or [], strict=True)
+            if self.texture is None
+            else ()
+        )
+        for predictions, sample_targets in pairs:
             for prediction, target in zip(predictions, sample_targets, strict=True):
                 if "partitions" in target:
                     if self.highres_visible_weight is None:
@@ -355,6 +370,14 @@ class AnnualLoss(nn.Module):
                 "view_consistency": consistency,
             }
         )
+        if self.texture is not None:
+            texture, patches = self.texture(
+                output.embedding_map[:, 0], output.validity_mask[:, 0], highres_targets
+            )
+            result["texture"] = texture
+            result["texture_weighted"] = self.highres_loss_weight * texture
+            result["texture_patches"] = patches
+            result["total"] = result["total"] + result["texture_weighted"]
         if self.feature_anchor_weight > 0:
             if anchor_output is None or teacher_output is None:
                 raise ValueError(

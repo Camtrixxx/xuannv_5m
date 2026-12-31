@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 import torch.distributed as distributed
 from torch.utils.data import DataLoader, DistributedSampler
@@ -80,17 +82,27 @@ class AnnualBatchStream:
         self.epoch += 1
 
 
-def annual_dataset(config, dataset_config, *, max_records=None):
+def annual_dataset(config, dataset_config, *, max_records=None, inference_only=False):
     if any(source != canonical for source, canonical in dataset_config.source_map.items()):
         raise ValueError("Annual configuration currently requires explicit identity source_map")
+    sources = config.model.input_sources
+    highres_filter = None
+    if config.model.annual_fusion == "texture":
+        if inference_only or not config.training.highres_loss_weight:
+            sources = {k: v for k, v in sources.items() if v.role == "temporal"}
+        else:
+            from xuannv_embedding.training.texture import eligible_texture
+
+            highres_filter = partial(eligible_texture, pan_sources=config.model.annual_pan_sources)
     dataset = AnnualObservationDataset(
         dataset_config.manifest_path,
         indexed=True,
         max_records=max_records,
         max_observations=config.data.highres_max_observations,
+        selected_sources=set(sources),
+        highres_filter=highres_filter,
     )
-    dataset.selected_sources = set(config.model.input_sources)
-    for source, specification in config.model.input_sources.items():
+    for source, specification in sources.items():
         schema = dataset.schemas.get(source)
         if (
             schema is None
