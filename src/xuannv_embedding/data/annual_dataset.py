@@ -8,6 +8,7 @@ import json
 import multiprocessing
 import os
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -38,6 +39,8 @@ class AnnualObservationDataset(Dataset):
         indexed: bool = False,
         max_records: int | None = None,
         max_observations: int | None = None,
+        selected_sources: set[str] | None = None,
+        highres_filter: Callable[[dict], bool] | None = None,
     ) -> None:
         self.directory = manifest.parent
         summary = json.loads((self.directory / "summary.json").read_text())
@@ -56,7 +59,8 @@ class AnnualObservationDataset(Dataset):
             months = document.meta.months
             years = {record.provenance["year"] for record in self.records}
         self.max_observations = max_observations
-        self.selected_sources = None
+        self.selected_sources = selected_sources
+        self.highres_filter = highres_filter
         if (
             len(years) != 1
             or None in years
@@ -66,6 +70,8 @@ class AnnualObservationDataset(Dataset):
         self.schemas = json.loads((self.directory / "sources.json").read_text())
         self.statistics = {}
         for source, schema in self.schemas.items():
+            if self.selected_sources is not None and source not in self.selected_sources:
+                continue
             path = self.directory / "statistics" / f"{source}_stats.json"
             if not path.exists():
                 continue
@@ -142,6 +148,9 @@ class AnnualObservationDataset(Dataset):
                     np.linspace(0, len(ordered) - 1, self.max_observations).round().astype(int)
                 )
                 observations = [ordered[position] for position in indices]
+            if schema["role"] == "highres" and self.highres_filter is not None:
+                # Preserve the audited per-source selection before skipping unused TIFFs.
+                observations = [item for item in observations if self.highres_filter(item)]
             if schema["role"] == "temporal":
                 size = 43 if source == "landsat" else 128
                 shape = (schema["channels"], size, size)
