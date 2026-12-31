@@ -164,7 +164,7 @@ class AnnualOutput(AEFOutput):
 
 
 class Annual5mModel(nn.Module):
-    """Low-resolution annual STP + native MS/PAN + gated joint 5 m decoding."""
+    """Annual 5 m representation with optional MS/PAN fusion or training-only texture targets."""
 
     def __init__(
         self,
@@ -197,8 +197,8 @@ class Annual5mModel(nn.Module):
         self.feature_dim = feature_dim
         self.embed_dim = embed_dim
         self.backbone = backbone
-        if fusion not in {"residual", "concat"}:
-            raise ValueError("Annual fusion must be residual or concat")
+        if fusion not in {"residual", "concat", "texture"}:
+            raise ValueError("Annual fusion must be residual, concat or texture")
         self.fusion = fusion
         self.context_pooling = context_pooling
         self.temporal_sources = tuple(
@@ -228,31 +228,32 @@ class Annual5mModel(nn.Module):
             else NativeEncoder(stem_dim, feature_dim)
         )
         self.lowres_pool = QualityPool(feature_dim)
-        self.highres_encoders = nn.ModuleDict(
-            {
-                name: NativeEncoder(
-                    sensor_channels[name],
-                    min(32, feature_dim) if name in self.pan_sources else feature_dim,
-                )
-                for name in self.highres_sources
-            }
-        )
-        self.highres_projections = nn.ModuleDict(
-            {name: nn.Conv2d(min(32, feature_dim), feature_dim, 1) for name in self.pan_sources}
-        )
-        self.highres_pools = nn.ModuleDict(
-            {name: QualityPool(feature_dim) for name in self.highres_sources}
-        )
-        self.joint = nn.Sequential(
-            nn.Conv2d(feature_dim * 3 + 2, feature_dim, 1),
-            nn.GELU(),
-            nn.Conv2d(feature_dim, feature_dim, 3, padding=1, groups=feature_dim),
-            nn.GELU(),
-            nn.Conv2d(feature_dim, feature_dim, 1),
-        )
-        self.gate = nn.Conv2d(feature_dim * 3 + 2, 1, 1)
-        nn.init.zeros_(self.gate.weight)
-        nn.init.constant_(self.gate.bias, -2.2)
+        if fusion != "texture":
+            self.highres_encoders = nn.ModuleDict(
+                {
+                    name: NativeEncoder(
+                        sensor_channels[name],
+                        min(32, feature_dim) if name in self.pan_sources else feature_dim,
+                    )
+                    for name in self.highres_sources
+                }
+            )
+            self.highres_projections = nn.ModuleDict(
+                {name: nn.Conv2d(min(32, feature_dim), feature_dim, 1) for name in self.pan_sources}
+            )
+            self.highres_pools = nn.ModuleDict(
+                {name: QualityPool(feature_dim) for name in self.highres_sources}
+            )
+            self.joint = nn.Sequential(
+                nn.Conv2d(feature_dim * 3 + 2, feature_dim, 1),
+                nn.GELU(),
+                nn.Conv2d(feature_dim, feature_dim, 3, padding=1, groups=feature_dim),
+                nn.GELU(),
+                nn.Conv2d(feature_dim, feature_dim, 1),
+            )
+            self.gate = nn.Conv2d(feature_dim * 3 + 2, 1, 1)
+            nn.init.zeros_(self.gate.weight)
+            nn.init.constant_(self.gate.bias, -2.2)
         if fusion == "concat":
             # 逐分支归一化后再联合解码：高分特征以与低分主干相同的量级进入 5 m 表征，
             # 不再是被门控压缩的小残差。无高分时分支为零，输出只由低分主干决定。
@@ -267,9 +268,13 @@ class Annual5mModel(nn.Module):
                 for name, source in target_sources.items()
             }
         )
-        self.highres_decoders = nn.ModuleDict(
-            {name: DateDecoder(embed_dim, sensor_channels[name]) for name in self.highres_sources}
-        )
+        if fusion != "texture":
+            self.highres_decoders = nn.ModuleDict(
+                {
+                    name: DateDecoder(embed_dim, sensor_channels[name])
+                    for name in self.highres_sources
+                }
+            )
 
     def forward(
         self,
@@ -353,20 +358,29 @@ class Annual5mModel(nn.Module):
             annual, size=output_size, mode="bilinear", align_corners=False
         )
         validity = functional.interpolate(low_support, size=output_size, mode="nearest") > 0
-        highres_observations = highres_observations or [[] for _ in range(batch_size)]
-        if len(highres_observations) != batch_size:
-            raise ValueError("Annual observation batch mismatch")
-        multispectral, pan, ms_support, pan_support = self._highres(highres_observations, low5)
-        if self.fusion == "concat":
-            low5 = self.branch_norms["low"](low5)
-            multispectral = self.branch_norms["ms"](multispectral) * ms_support
-            pan = self.branch_norms["pan"](pan) * pan_support
-        combined = torch.cat((low5, multispectral, pan, ms_support, pan_support), dim=1)
-        available = torch.maximum(ms_support, pan_support)
-        if self.fusion == "concat":
-            refined = low5 + available * self.joint(combined)
+        if self.fusion == "texture":
+            # Only the training criterion reads high-resolution targets. Neither their
+            # values nor their availability can change the public embedding or support.
+            refined = low5
+            ms_support = low5.new_zeros(batch_size, 1, *output_size)
+            pan_support = low5.new_zeros(batch_size, 1, *output_size)
+            highres_requests: list[list[dict]] = []
         else:
-            refined = low5 + available * self.gate(combined).sigmoid() * self.joint(combined)
+            highres_observations = highres_observations or [[] for _ in range(batch_size)]
+            if len(highres_observations) != batch_size:
+                raise ValueError("Annual observation batch mismatch")
+            highres_requests = reconstruction_requests or highres_observations
+            multispectral, pan, ms_support, pan_support = self._highres(highres_observations, low5)
+            if self.fusion == "concat":
+                low5 = self.branch_norms["low"](low5)
+                multispectral = self.branch_norms["ms"](multispectral) * ms_support
+                pan = self.branch_norms["pan"](pan) * pan_support
+            combined = torch.cat((low5, multispectral, pan, ms_support, pan_support), dim=1)
+            available = torch.maximum(ms_support, pan_support)
+            if self.fusion == "concat":
+                refined = low5 + available * self.joint(combined)
+            else:
+                refined = low5 + available * self.gate(combined).sigmoid() * self.joint(combined)
         embedding = (
             self.bottleneck(refined)
             if sample_vmf is None
@@ -386,9 +400,7 @@ class Annual5mModel(nn.Module):
                     ],
                     dim=1,
                 )
-            for sample_index, requests in enumerate(
-                reconstruction_requests or highres_observations
-            ):
+            for sample_index, requests in enumerate(highres_requests):
                 for request in requests:
                     source = request["source"]
                     prediction = self.highres_decoders[source](
