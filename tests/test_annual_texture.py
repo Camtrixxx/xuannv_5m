@@ -47,6 +47,12 @@ def raw():
     return batch
 
 
+def prepare(raw, config):
+    return prepare_annual_batch(
+        raw, config, training=True, generator=torch.Generator().manual_seed(9)
+    )
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -142,3 +148,64 @@ def test_texture_embedding_and_decoders_depend_only_on_low_resolution(config, ra
         frames[source] = torch.zeros_like(frames[source])
         changed = model_forward(model, dict(batch, source_frames=frames))
         assert not torch.equal(reference.embedding_map, changed.embedding_map)
+
+
+def test_texture_uses_local_contrast_and_excludes_nodata(config, raw):
+    item = raw["highres_observations"][0][-1]
+    assert item["metadata"]["source"].startswith("JL")
+    raw["highres_observations"] = [[item]]
+    values = item["values"].zero_()
+    values[:, :, 1:16:2] = 1
+    values[:, :, 17::2] = 3
+    item["mask"][:4, :4] = False
+    values[:, :4, :4] = float("nan")
+    target = prepare(raw, config)["highres_targets"]
+    assert target["mask"].shape == target["values"].shape == (1, 16, 16)
+    assert not target["mask"][0, :2, :2].any()
+    assert target["mask"][0, 2:].all()
+    assert torch.isfinite(target["values"]).all()
+    assert target["values"][0, 4, 12] > target["values"][0, 4, 3]
+
+
+@pytest.mark.parametrize("source", ["GF", "JL"])
+def test_texture_alone_trains_both_head_and_bottleneck(config, raw, source):
+    system = build_training_system(config)
+    items = raw["highres_observations"][0]
+    raw["highres_observations"] = [[x for x in items if x["metadata"]["source"].startswith(source)]]
+    batch = prepare(raw, config)
+    assert "highres_observations" not in batch and "reconstruction_requests" not in batch
+    losses = system(batch)
+    assert losses["texture_patches"] == 1
+    assert losses["texture"] > 0
+    torch.testing.assert_close(losses["texture_weighted"], 0.1 * losses["texture"])
+    torch.testing.assert_close(
+        losses["total"],
+        losses["recon"] + losses["uniformity_weighted"] + losses["texture_weighted"],
+    )
+    losses["texture_weighted"].backward()
+    for layer in (system.criterion.texture.head[0], system.model.bottleneck.proj):
+        assert torch.isfinite(layer.weight.grad).all() and layer.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("case", ["empty", "unresolved", "offset", "sparse_pan", "flat"])
+def test_unusable_texture_keeps_lowres_loss_and_zero_head_gradients(config, raw, case):
+    item = raw["highres_observations"][0][0]
+    assert item["metadata"]["source"].startswith("GF")
+    raw["highres_observations"] = [[]] if case == "empty" else [[item]]
+    if case == "unresolved":
+        item["metadata"]["relative_registration"]["status"] = "unresolved"
+    elif case == "offset":
+        item["metadata"]["relative_registration"]["offset_m"] = 10
+    elif case == "sparse_pan":
+        item["metadata"]["valid_fraction"] = 0.49
+    elif case == "flat":
+        item["values"].zero_()
+    system = build_training_system(config)
+    losses = system(prepare(raw, config))
+    assert losses["texture_patches"] == losses["texture"] == 0
+    assert losses["recon_s1_recon"] > 0 and losses["recon_s2_recon"] > 0
+    torch.testing.assert_close(losses["total"], losses["recon"] + losses["uniformity_weighted"])
+    losses["total"].backward()
+    assert system.model.bottleneck.proj.weight.grad.abs().sum() > 0
+    for parameter in system.criterion.texture.parameters():
+        assert parameter.grad is not None and not parameter.grad.any()
