@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -11,8 +12,10 @@ from test_annual_model import annual_config, model_forward, raw_batch
 
 from xuannv_embedding.config import Config, ConfigError
 from xuannv_embedding.data.annual_dataset import AnnualObservationDataset
+from xuannv_embedding.export.annual import export_annual_batches
 from xuannv_embedding.training.annual import prepare_annual_batch
 from xuannv_embedding.training.annual_data import annual_dataset
+from xuannv_embedding.training.checkpoint import load_training_checkpoint, save_training_checkpoint
 from xuannv_embedding.training.cli import build_training_system
 from xuannv_embedding.utils.manifest import ManifestRecord, write_manifest
 
@@ -209,3 +212,55 @@ def test_unusable_texture_keeps_lowres_loss_and_zero_head_gradients(config, raw,
     assert system.model.bottleneck.proj.weight.grad.abs().sum() > 0
     for parameter in system.criterion.texture.parameters():
         assert parameter.grad is not None and not parameter.grad.any()
+
+
+def test_texture_checkpoint_restores_head_optimizer_and_lowres_export(config, raw, tmp_path):
+    system = build_training_system(config)
+    optimizer = torch.optim.AdamW(system.parameters())
+    system(prepare(raw, config))["total"].backward()
+    optimizer.step()
+    path = tmp_path / "state.pt"
+    schema = config.model.sensor_channels
+    save_training_checkpoint(
+        path,
+        model=system.model,
+        criterion=system.criterion,
+        optimizer=optimizer,
+        scheduler=None,
+        epoch=0,
+        config_sha256="a" * 64,
+        git_sha="b" * 40,
+        source_schema=schema,
+        regions=["national2020"],
+    )
+    resumed = build_training_system(config)
+    restored = torch.optim.AdamW(resumed.parameters())
+    load_training_checkpoint(
+        path,
+        model=resumed.model,
+        criterion=resumed.criterion,
+        optimizer=restored,
+        expected_config_sha256="a" * 64,
+        expected_source_schema=schema,
+        expected_regions=["national2020"],
+    )
+    first = system.criterion.texture.head[0].weight
+    second = resumed.criterion.texture.head[0].weight
+    assert torch.equal(first, second)
+    assert torch.equal(optimizer.state[first]["exp_avg"], restored.state[second]["exp_avg"])
+    raw["metadata"][0]["output_grid"] = {
+        "shape": [32, 32],
+        "spacing_m": 5,
+        "crs": "EPSG:32650",
+        "transform": [5, 0, 500000, 0, -5, 4000000],
+    }
+    with_hr = export_annual_batches(
+        system.model, [raw], tmp_path / "full", config=config, device="cpu"
+    )
+    raw["highres_observations"] = [[]]
+    low = export_annual_batches(resumed.model, [raw], tmp_path / "low", config=config, device="cpu")
+    with np.load(with_hr[0]) as full, np.load(low[0]) as exported:
+        np.testing.assert_array_equal(full["embedding"], exported["embedding"])
+        assert exported["validity_mask"].all()
+        assert not exported["ms5m_weighted_support"].any()
+        assert not exported["pan2m_weighted_support"].any()
