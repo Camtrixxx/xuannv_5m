@@ -229,6 +229,7 @@ def load_model(config_path: Path, checkpoint: Path, device: torch.device):
     state = load_training_checkpoint(
         checkpoint,
         model=system.model,
+        criterion=system.criterion if config.model.annual_fusion == "texture" else None,
         expected_config_sha256=digest(config_path),
         expected_source_schema={
             key: asdict(value) for key, value in config.model.input_sources.items()
@@ -384,6 +385,8 @@ def reconstruction(args) -> None:
         ),
     )
     criterion = AnnualLoss(evaluation).to(device)
+    if criterion.texture is not None:
+        criterion.texture.load_state_dict(system.criterion.texture.state_dict())
     rows = []
     with torch.inference_mode():
         for frozen, dc in zip(plan["datasets"], config.data.datasets, strict=True):
@@ -437,7 +440,7 @@ def reconstruction(args) -> None:
                     {
                         "patch_id": patch_id,
                         "year": year,
-                        "highres_observations": len(batch["highres_targets"][0]),
+                        "highres_observations": len(raw["highres_observations"][0]),
                         **{key: float(value) for key, value in losses.items()},
                     }
                 )
@@ -458,13 +461,13 @@ def reconstruction(args) -> None:
         },
     }
     hr = [row for row in rows if row["highres_observations"]]
+    supported_metrics = (
+        ["texture", "texture_weighted"]
+        if criterion.texture is not None
+        else ["highres_recon", "highres_visible_recon", "highres_heldout_recon"]
+    )
     result["highres_supported_mean"] = (
-        {
-            key: float(np.mean([row[key] for row in hr]))
-            for key in ["highres_recon", "highres_visible_recon", "highres_heldout_recon"]
-        }
-        if hr
-        else {}
+        {key: float(np.mean([row[key] for row in hr])) for key in supported_metrics} if hr else {}
     )
     write_json(args.plan.parent / "evaluation" / args.arm / "reconstruction.json", result)
     print(
@@ -583,7 +586,9 @@ def export(args) -> None:
             )
             if json.loads(Path(str(manifest) + ".meta.json").read_text())["record_count"] == 0:
                 continue
-            dataset = annual_dataset(config, replace(dc, manifest_path=manifest))
+            dataset = annual_dataset(
+                config, replace(dc, manifest_path=manifest), inference_only=True
+            )
             indices = [
                 index for index, record in enumerate(dataset.records) if record.patch_id in want
             ]
@@ -622,7 +627,7 @@ def export(args) -> None:
                             valid=valid[0].cpu().numpy(),
                             split=split,
                             city=cities[patch_id],
-                            highres_obs=len(batch["highres_observations"][i]),
+                            highres_obs=len(raw["highres_observations"][i]),
                             transform=np.asarray(meta["output_grid"]["transform"]),
                         )
                 print(
