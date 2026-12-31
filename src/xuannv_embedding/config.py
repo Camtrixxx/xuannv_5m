@@ -192,7 +192,7 @@ class ModelConfig:
     annual_feature_dim: int = 128
     annual_pan_sources: list[str] = field(default_factory=list)
     annual_backbone: Literal["stp", "conv"] = "stp"
-    annual_fusion: Literal["residual", "concat"] = "residual"
+    annual_fusion: Literal["residual", "concat", "texture"] = "residual"
     annual_context_pooling: bool = False
     annual_exact_mask_coverage: bool = False
     annual_highres_support_mode: Literal["legacy", "geometric"] = "legacy"
@@ -531,8 +531,8 @@ def _parse_model(value: Any) -> ModelConfig:
     if architecture not in {"monthly", "annual5m"} or backbone not in {"stp", "conv"}:
         raise ConfigError("Invalid model architecture or annual_backbone")
     fusion = _string(raw.get("annual_fusion", "residual"), "model.annual_fusion")
-    if fusion not in {"residual", "concat"}:
-        raise ConfigError("model.annual_fusion must be residual or concat")
+    if fusion not in {"residual", "concat", "texture"}:
+        raise ConfigError("model.annual_fusion must be residual, concat or texture")
     support_mode = _string(
         raw.get("annual_highres_support_mode", "legacy"), "model.annual_highres_support_mode"
     )
@@ -1038,7 +1038,8 @@ def _validate_cross_contracts(
     if training.view_consistency_ema_decay >= 1:
         raise ConfigError("training.view_consistency_ema_decay 必须小于 1")
     if model.architecture != "annual5m" and (
-        model.annual_context_pooling
+        model.annual_fusion == "texture"
+        or model.annual_context_pooling
         or model.annual_exact_mask_coverage
         or training.highres_visible_weight is not None
         or training.latent_prediction_pool_factors is not None
@@ -1049,6 +1050,18 @@ def _validate_cross_contracts(
     ):
         raise ConfigError("Context pooling and multiscale objectives require annual5m")
     if model.architecture == "annual5m":
+        if model.annual_fusion == "texture":
+            temporal = {k for k, spec in model.input_sources.items() if spec.role == "temporal"}
+            if temporal != {"s1", "s2"}:
+                raise ConfigError("Annual texture mode requires S1 and S2 as the temporal inputs")
+            if not training.highres_visible_targets or training.highres_visible_weight is not None:
+                raise ConfigError("Annual texture supervision uses all valid highres targets")
+            if training.highres_availability_dropout is not None:
+                raise ConfigError("Annual texture mode has no highres encoder inputs to drop")
+            if training.highres_loss_weight and not any(
+                spec.role == "highres" for spec in model.input_sources.values()
+            ):
+                raise ConfigError("Nonzero texture loss needs a highres supervision source")
         if model.num_months != 12 or model.ref_month != 1 or data.target_months:
             raise ConfigError("annual5m requires twelve calendar months and no target_months")
         if model.annual_feature_dim % model.stp.num_heads:
